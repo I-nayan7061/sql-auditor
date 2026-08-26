@@ -17,14 +17,15 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-logger = logging.getLogger("SecAssessmentEngine")
+logger = logging.getLogger("SQLAssessmentEngine")
 
 DISCLAIMER_BANNER = """
 ================================================================================
                     LEGAL & ETHICAL USE NOTICE
-  This tool is intended exclusively for authorized auditing, defensive analysis,
-  and testing of systems you own or have explicit, documented permission to test.
-  Unauthorized scanning of third-party systems is illegal and strictly prohibited.
+  This tool is the SQL Assessment Engine intended exclusively for authorized
+  auditing, defensive analysis, and testing of systems you own or have explicit,
+  documented permission to test. Unauthorized scanning of third-party systems
+  is illegal and strictly prohibited.
 ================================================================================
 """
 
@@ -34,22 +35,24 @@ DEFAULT_ALLOWED_HOSTS: Set[str] = {
     "::1",
 }
 
+# High-precision database error signatures (excluding loose patterns like 'internal server error' to prevent false positives)
 DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
     "MySQL / MariaDB": [
         r"you have an error in your sql syntax",
-        r"warning: mysql",
-        r"valid mysql result",
+        r"check the manual that corresponds to your (mysql|mariadb) server version",
         r"mySqlClient\.",
         r"com\.mysql\.jdbc\.exceptions",
-        r"check the manual that corresponds to your (mysql|mariadb) server version",
+        r"warning:\s+mysql[a-z_]*\(",
+        r"Column count doesn't match value count at row",
+        r"Table '[^']+' doesn't exist",
     ],
     "PostgreSQL": [
         r"postgresql.*error",
-        r"warning: pg_query",
-        r"valid postgresql result",
-        r"pg_query\(\): query failed",
         r"org\.postgresql\.util\.psqlexception",
-        r"error: syntax error at or near",
+        r"error:\s+syntax error at or near",
+        r"pg_query\(\):\s+query failed",
+        r"error:\s+unterminated quoted string",
+        r"warning:\s+pg_[a-z_]*\(",
     ],
     "Microsoft SQL Server": [
         r"driver.* sql[\-\_\ ]*server",
@@ -58,10 +61,10 @@ DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
         r"syntax error in query expression",
         r"microsoft ole db provider for odbc drivers",
         r"cannot initialize the data source object of ole db provider",
+        r"\[sql server\]Line \d+: Incorrect syntax near",
     ],
     "Oracle": [
-        r"ora-[0-9]{5}",
-        r"oracle error",
+        r"\bora-[0-9]{5}\b",
         r"quoted string not properly terminated",
         r"oracle\.jdbc\.driver",
         r"sql command not properly ended",
@@ -75,14 +78,13 @@ DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
     "IBM DB2": [
         r"cli driver.*db2",
         r"db2 sql error",
-        r"sqlcode=[0-9\-]+",
+        r"\bsqlcode=[0-9\-]+\b",
     ],
-    "Generic / Engine Leak": [
-        r"database query failed",
-        r"internal server error",
-        r"sql syntax.*error",
-        r"syntax error.*sql",
-        r"unhandled exception.*database",
+    "Generic SQL Engine Leak": [
+        r"syntax error in sql statement",
+        r"unexpected end of sql command",
+        r"sqlstate\[\d+\]",
+        r"unhandled exception.*sql(exception|query)",
     ],
 }
 
@@ -133,6 +135,8 @@ class ProbeResult:
     db_error_matched: Optional[str]
     heuristics: HeuristicScore
     anomaly_detected: bool
+    raw_request: Optional[str] = None
+    raw_response_snippet: Optional[str] = None
 
 
 @dataclass
@@ -151,11 +155,15 @@ class ScannerEngine:
         allowed_hosts: Optional[Set[str]] = None,
         timeout: int = 8,
         retries: int = 2,
-        user_agent: str = "SecAssessmentEngine/3.0 (Security Audit Framework)",
+        size_divergence_threshold: float = 0.35,
+        similarity_threshold: float = 0.70,
+        user_agent: str = "SQLAssessmentEngine/3.0 (SQL Injection Audit Framework)",
     ):
         self.allowed_hosts = set(allowed_hosts) if allowed_hosts else set(DEFAULT_ALLOWED_HOSTS)
         self.timeout = timeout
         self.retries = retries
+        self.size_divergence_threshold = size_divergence_threshold
+        self.similarity_threshold = similarity_threshold
         self.session = requests.Session()
 
         retry_strategy = Retry(
@@ -187,11 +195,27 @@ class ScannerEngine:
         req_timeout = timeout if timeout is not None else self.timeout
         attempts = 0
 
+        # Construct raw request string for debug logging
+        param_str = f"?{urlencode(params)}" if params else ""
+        full_req_url = f"{url}{param_str}"
+        logger.debug(">> HTTP Request: GET %s (timeout: %ds)", full_req_url, req_timeout)
+
         while attempts <= self.retries:
             try:
                 start_time = time.perf_counter()
                 response = self.session.get(url, params=params, timeout=req_timeout)
                 response_time = time.perf_counter() - start_time
+
+                # Log raw HTTP response details
+                resp_preview = response.text[:250].replace("\r", " ").replace("\n", " ")
+                logger.debug(
+                    "<< HTTP Response: GET %s -> Status: %d | Latency: %.4fs | Size: %dB | Preview: %r",
+                    full_req_url,
+                    response.status_code,
+                    response_time,
+                    len(response.content),
+                    resp_preview,
+                )
                 return response, response_time
             except requests.exceptions.Timeout as error:
                 attempts += 1
@@ -211,9 +235,11 @@ class ScannerEngine:
                     url,
                     error,
                 )
+                logger.debug("<< HTTP Request Failed (Timeout): GET %s after %d attempts", full_req_url, attempts)
                 return None, 0.0
             except requests.RequestException as error:
                 logger.error("Request failure on %s: %s", url, error)
+                logger.debug("<< HTTP Request Failed (Exception): GET %s | Error: %s", full_req_url, error)
                 return None, 0.0
 
     def establish_baseline(self, url: str) -> Optional[Baseline]:
@@ -245,6 +271,7 @@ class ScannerEngine:
         response: requests.Response,
         response_time: float,
         boolean_divergence: bool = False,
+        time_delay_detected: Optional[bool] = None,
         time_delay_confirmed: bool = False,
         timed_out: bool = False,
     ) -> Tuple[HeuristicScore, Optional[str]]:
@@ -252,14 +279,17 @@ class ScannerEngine:
         status_changed = response.status_code != baseline.status_code
         size_delta = abs(len(response.content) - baseline.response_size)
         size_divergence_ratio = size_delta / max(baseline.response_size, 1)
-        time_delay_detected = (response_time - baseline.response_time) > 3.5
+
+        if time_delay_detected is None:
+            time_delay_detected = (response_time - baseline.response_time) > 3.5
+
         similarity = self.calculate_similarity_ratio(baseline.body, response.text)
 
         heuristics = HeuristicScore(
             syntax_error_detected=bool(db_error),
             status_code_changed=status_changed,
             size_divergence_ratio=round(size_divergence_ratio, 4),
-            time_delay_detected=time_delay_detected or time_delay_confirmed,
+            time_delay_detected=time_delay_detected,
             time_delay_confirmed=time_delay_confirmed,
             timed_out=timed_out,
             content_similarity_ratio=round(similarity, 4),
@@ -351,6 +381,9 @@ class ScannerEngine:
                 size_delta = len(resp.content) - baseline.response_size
                 time_delta = resp_time - baseline.response_time
 
+                raw_req_str = f"GET {base_url}?{urlencode(injected)}"
+                raw_resp_str = resp.text[:300]
+
                 results.append(
                     ProbeResult(
                         parameter=param_name,
@@ -364,6 +397,8 @@ class ScannerEngine:
                         db_error_matched=db_error,
                         heuristics=heuristics,
                         anomaly_detected=heuristics.is_anomaly,
+                        raw_request=raw_req_str,
+                        raw_response_snippet=raw_resp_str,
                     )
                 )
 
@@ -390,6 +425,9 @@ class ScannerEngine:
                     baseline, resp_true, true_time, boolean_divergence=boolean_diverged
                 )
 
+                raw_req_str = f"GET {base_url}?{urlencode(params_true)} (vs {urlencode(params_false)})"
+                raw_resp_str = resp_true.text[:300]
+
                 results.append(
                     ProbeResult(
                         parameter=param_name,
@@ -403,6 +441,8 @@ class ScannerEngine:
                         db_error_matched=db_err,
                         heuristics=heuristics_true,
                         anomaly_detected=heuristics_true.is_anomaly,
+                        raw_request=raw_req_str,
+                        raw_response_snippet=raw_resp_str,
                     )
                 )
 
@@ -446,16 +486,17 @@ class ScannerEngine:
                     else:
                         time_confirmed = True
 
+                raw_req_str = f"GET {base_url}?{urlencode(injected)}"
+
                 if resp is not None:
                     heuristics, db_error = self.evaluate_heuristics(
                         baseline,
                         resp,
                         resp_time,
+                        time_delay_detected=time_confirmed,
                         time_delay_confirmed=time_confirmed,
                         timed_out=timed_out,
                     )
-                    if delay_detected and not time_confirmed:
-                        heuristics.time_delay_detected = False
 
                     results.append(
                         ProbeResult(
@@ -470,6 +511,8 @@ class ScannerEngine:
                             db_error_matched=db_error,
                             heuristics=heuristics,
                             anomaly_detected=heuristics.is_anomaly,
+                            raw_request=raw_req_str,
+                            raw_response_snippet=resp.text[:300],
                         )
                     )
                 elif time_confirmed:
@@ -491,6 +534,8 @@ class ScannerEngine:
                             db_error_matched=None,
                             heuristics=heuristics,
                             anomaly_detected=True,
+                            raw_request=raw_req_str,
+                            raw_response_snippet="[Request Timed Out on All Retries]",
                         )
                     )
 
@@ -513,7 +558,7 @@ class ScannerEngine:
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Web Application Differential Security Assessment Engine",
+        description="SQL Assessment Engine - Differential & Time-Based Security Audit Framework",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -540,6 +585,23 @@ def parse_arguments() -> argparse.Namespace:
         help="Number of retries on request timeout (default: 2)",
     )
     parser.add_argument(
+        "--verbose", "-v",
+        action="store_true",
+        help="Enable verbose debug logging (including raw HTTP requests/responses)",
+    )
+    parser.add_argument(
+        "--size-threshold",
+        type=float,
+        default=0.35,
+        help="Size divergence ratio threshold for anomaly detection (default: 0.35)",
+    )
+    parser.add_argument(
+        "--similarity-threshold",
+        type=float,
+        default=0.70,
+        help="Content similarity threshold below which an anomaly is flagged (default: 0.70)",
+    )
+    parser.add_argument(
         "--output", "-o",
         type=str,
         default="assessment_report.json",
@@ -556,6 +618,10 @@ def parse_arguments() -> argparse.Namespace:
 def main() -> None:
     print(DISCLAIMER_BANNER)
     args = parse_arguments()
+
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+        logger.setLevel(logging.DEBUG)
 
     target = args.target
     if not target:
@@ -575,12 +641,18 @@ def main() -> None:
     if args.allowed_hosts:
         allowed.update(args.allowed_hosts)
 
-    engine = ScannerEngine(allowed_hosts=allowed, timeout=args.timeout, retries=args.retries)
+    engine = ScannerEngine(
+        allowed_hosts=allowed,
+        timeout=args.timeout,
+        retries=args.retries,
+        size_divergence_threshold=args.size_threshold,
+        similarity_threshold=args.similarity_threshold,
+    )
     report = engine.execute_assessment(target)
 
     if report:
         print("\n" + "=" * 70)
-        print(f"ASSESSMENT REPORT FOR: {report.target_url}")
+        print(f"SQL ASSESSMENT REPORT FOR: {report.target_url}")
         print(f"Total Probes:       {report.probes_run}")
         print(f"Anomalies Flagged:  {report.anomalies_found}")
         print("=" * 70)
@@ -595,7 +667,7 @@ def main() -> None:
 
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(asdict(report), f, indent=2)
-        logger.info("Full assessment report saved to '%s'", args.output)
+        logger.info("Full SQL assessment report saved to '%s'", args.output)
 
 
 if __name__ == "__main__":
