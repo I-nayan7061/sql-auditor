@@ -1,4 +1,4 @@
-# SQL Auditor (SecAssessmentEngine)
+# SQL Auditor (SQL Assessment Engine)
 
 **Web Application Differential Security Assessment Engine**
 
