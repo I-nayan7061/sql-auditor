@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.json
+.venv/
+venv/
+env/
+.env
