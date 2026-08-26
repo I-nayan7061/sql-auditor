@@ -40,33 +40,49 @@ DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
         r"warning: mysql",
         r"valid mysql result",
         r"mySqlClient\.",
+        r"com\.mysql\.jdbc\.exceptions",
+        r"check the manual that corresponds to your (mysql|mariadb) server version",
     ],
     "PostgreSQL": [
         r"postgresql.*error",
         r"warning: pg_query",
         r"valid postgresql result",
         r"pg_query\(\): query failed",
+        r"org\.postgresql\.util\.psqlexception",
+        r"error: syntax error at or near",
     ],
     "Microsoft SQL Server": [
         r"driver.* sql[\-\_\ ]*server",
         r"ole db provider for sql server",
         r"unclosed quotation mark after the character string",
         r"syntax error in query expression",
+        r"microsoft ole db provider for odbc drivers",
+        r"cannot initialize the data source object of ole db provider",
     ],
     "Oracle": [
         r"ora-[0-9]{5}",
         r"oracle error",
         r"quoted string not properly terminated",
+        r"oracle\.jdbc\.driver",
+        r"sql command not properly ended",
     ],
     "SQLite": [
         r"sqlite3\.operationalerror",
         r"sqlite_error",
         r"near \".*\": syntax error",
+        r"unrecognized token:",
+    ],
+    "IBM DB2": [
+        r"cli driver.*db2",
+        r"db2 sql error",
+        r"sqlcode=[0-9\-]+",
     ],
     "Generic / Engine Leak": [
         r"database query failed",
         r"internal server error",
         r"sql syntax.*error",
+        r"syntax error.*sql",
+        r"unhandled exception.*database",
     ],
 }
 
@@ -85,6 +101,8 @@ class HeuristicScore:
     status_code_changed: bool = False
     size_divergence_ratio: float = 0.0
     time_delay_detected: bool = False
+    time_delay_confirmed: bool = False
+    timed_out: bool = False
     content_similarity_ratio: float = 1.0
     boolean_differential_confirmed: bool = False
 
@@ -93,10 +111,12 @@ class HeuristicScore:
         return (
             self.syntax_error_detected
             or self.boolean_differential_confirmed
+            or self.time_delay_confirmed
+            or self.time_delay_detected
+            or self.timed_out
             or self.status_code_changed
             or self.size_divergence_ratio > 0.35
             or self.content_similarity_ratio < 0.70
-            or self.time_delay_detected
         )
 
 
@@ -135,6 +155,7 @@ class ScannerEngine:
     ):
         self.allowed_hosts = set(allowed_hosts) if allowed_hosts else set(DEFAULT_ALLOWED_HOSTS)
         self.timeout = timeout
+        self.retries = retries
         self.session = requests.Session()
 
         retry_strategy = Retry(
@@ -158,16 +179,42 @@ class ScannerEngine:
         return hostname in self.allowed_hosts
 
     def send_request(
-        self, url: str, params: Optional[Dict[str, Any]] = None
+        self,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: Optional[int] = None,
     ) -> Tuple[Optional[requests.Response], float]:
-        try:
-            start_time = time.perf_counter()
-            response = self.session.get(url, params=params, timeout=self.timeout)
-            response_time = time.perf_counter() - start_time
-            return response, response_time
-        except requests.RequestException as error:
-            logger.error("Request failure on %s: %s", url, error)
-            return None, 0.0
+        req_timeout = timeout if timeout is not None else self.timeout
+        attempts = 0
+
+        while attempts <= self.retries:
+            try:
+                start_time = time.perf_counter()
+                response = self.session.get(url, params=params, timeout=req_timeout)
+                response_time = time.perf_counter() - start_time
+                return response, response_time
+            except requests.exceptions.Timeout as error:
+                attempts += 1
+                if attempts <= self.retries:
+                    logger.warning(
+                        "Timeout on %s (attempt %d/%d), retrying: %s",
+                        url,
+                        attempts,
+                        self.retries + 1,
+                        error,
+                    )
+                    time.sleep(0.2 * attempts)
+                    continue
+                logger.error(
+                    "Request timed out after %d retries on %s: %s",
+                    self.retries,
+                    url,
+                    error,
+                )
+                return None, 0.0
+            except requests.RequestException as error:
+                logger.error("Request failure on %s: %s", url, error)
+                return None, 0.0
 
     def establish_baseline(self, url: str) -> Optional[Baseline]:
         response, resp_time = self.send_request(url)
@@ -198,6 +245,8 @@ class ScannerEngine:
         response: requests.Response,
         response_time: float,
         boolean_divergence: bool = False,
+        time_delay_confirmed: bool = False,
+        timed_out: bool = False,
     ) -> Tuple[HeuristicScore, Optional[str]]:
         db_error = self.detect_db_errors(response.text)
         status_changed = response.status_code != baseline.status_code
@@ -210,7 +259,9 @@ class ScannerEngine:
             syntax_error_detected=bool(db_error),
             status_code_changed=status_changed,
             size_divergence_ratio=round(size_divergence_ratio, 4),
-            time_delay_detected=time_delay_detected,
+            time_delay_detected=time_delay_detected or time_delay_confirmed,
+            time_delay_confirmed=time_delay_confirmed,
+            timed_out=timed_out,
             content_similarity_ratio=round(similarity, 4),
             boolean_differential_confirmed=boolean_divergence,
         )
@@ -255,16 +306,40 @@ class ScannerEngine:
             )
             test_params = {k: v[0] if isinstance(v, list) and v else "" for k, v in query_params.items()}
 
-        syntax_probes = ["'", "\"", "'--", "')--"]
+        syntax_probes = [
+            ("Single Quote", "'"),
+            ("Double Quote", "\""),
+            ("Backtick", "`"),
+            ("Parenthesis Closure", "')"),
+            ("Comment Termination", "'--"),
+            ("Inline Comment", "/**/"),
+            ("Escaped Quote", "\\'"),
+            ("Arithmetic Expression", "1-0"),
+        ]
+
         boolean_probes = [
-            ("True-Condition", " AND 1=1", "False-Condition", " AND 1=2"),
-            ("True-Quote", "' OR 'a'='a", "False-Quote", "' OR 'a'='b"),
+            ("Numeric AND Equality", " AND 1=1", "Numeric AND Falsehood", " AND 1=2"),
+            ("String Single Quote True", "' OR 'a'='a", "String Single Quote False", "' OR 'a'='b"),
+            ("String Double Quote True", "\" OR \"a\"=\"a", "String Double Quote False", "\" OR \"a\"=\"b"),
+            ("Parenthesis Boolean True", "') OR ('1'='1", "Parenthesis Boolean False", "') OR ('1'='2"),
+            ("Numeric OR True", " OR 1=1", "Numeric OR False", " OR 1=2"),
+        ]
+
+        time_probes = [
+            ("MySQL Sleep String", "' OR (SELECT SLEEP(5))=0-- -", 5.0),
+            ("MySQL Sleep Numeric", " AND (SELECT SLEEP(5))", 5.0),
+            ("PostgreSQL Sleep String", "'; SELECT pg_sleep(5)--", 5.0),
+            ("PostgreSQL Sleep Expression", "' AND (SELECT 1 FROM pg_sleep(5))--", 5.0),
+            ("MSSQL WaitFor Delay", "'; WAITFOR DELAY '0:0:5'--", 5.0),
+            ("Oracle Sleep Delay", "' AND 1=dbms_pipe.receive_message('RDS', 5)--", 5.0),
+            ("Generic Sleep Function", "' OR SLEEP(5)--", 5.0),
+            ("Parenthesis Sleep Probe", "') OR (SELECT SLEEP(5))=0--", 5.0),
         ]
 
         results: List[ProbeResult] = []
 
         for param_name, orig_val in test_params.items():
-            for probe in syntax_probes:
+            for probe_label, probe in syntax_probes:
                 injected = dict(test_params)
                 injected[param_name] = f"{orig_val}{probe}"
                 resp, resp_time = self.send_request(base_url, params=injected)
@@ -279,7 +354,7 @@ class ScannerEngine:
                 results.append(
                     ProbeResult(
                         parameter=param_name,
-                        probe_type="Syntax Boundary Check",
+                        probe_type=f"Syntax Probe ({probe_label})",
                         probe_value=probe,
                         status_code=resp.status_code,
                         response_time=round(resp_time, 4),
@@ -331,6 +406,94 @@ class ScannerEngine:
                     )
                 )
 
+            for probe_label, probe, expected_delay in time_probes:
+                injected = dict(test_params)
+                injected[param_name] = f"{orig_val}{probe}"
+                resp, resp_time = self.send_request(base_url, params=injected)
+
+                delay_threshold = expected_delay * 0.7
+                delay_detected = False
+                if resp is not None:
+                    delay_detected = (resp_time - baseline.response_time) >= delay_threshold
+                else:
+                    delay_detected = True
+
+                time_confirmed = False
+                timed_out = resp is None
+
+                if delay_detected:
+                    logger.info(
+                        "Potential time delay detected for %s (%s). Verifying against network variance...",
+                        param_name,
+                        probe_label,
+                    )
+                    conf_resp, conf_time = self.send_request(base_url, params=injected)
+                    if conf_resp is not None:
+                        if (conf_time - baseline.response_time) >= delay_threshold:
+                            time_confirmed = True
+                            logger.warning(
+                                "Confirmed Time-Based SQLi on '%s' with %s (Delay: %.2fs)",
+                                param_name,
+                                probe_label,
+                                conf_time,
+                            )
+                        else:
+                            logger.info(
+                                "Transient network variance filtered on '%s' (Confirmation latency: %.2fs)",
+                                param_name,
+                                conf_time,
+                            )
+                    else:
+                        time_confirmed = True
+
+                if resp is not None:
+                    heuristics, db_error = self.evaluate_heuristics(
+                        baseline,
+                        resp,
+                        resp_time,
+                        time_delay_confirmed=time_confirmed,
+                        timed_out=timed_out,
+                    )
+                    if delay_detected and not time_confirmed:
+                        heuristics.time_delay_detected = False
+
+                    results.append(
+                        ProbeResult(
+                            parameter=param_name,
+                            probe_type=f"Time-Based SQLi ({probe_label})",
+                            probe_value=probe,
+                            status_code=resp.status_code,
+                            response_time=round(resp_time, 4),
+                            response_size=len(resp.content),
+                            size_delta=len(resp.content) - baseline.response_size,
+                            time_delta=round(resp_time - baseline.response_time, 4),
+                            db_error_matched=db_error,
+                            heuristics=heuristics,
+                            anomaly_detected=heuristics.is_anomaly,
+                        )
+                    )
+                elif time_confirmed:
+                    heuristics = HeuristicScore(
+                        time_delay_detected=True,
+                        time_delay_confirmed=True,
+                        timed_out=True,
+                    )
+                    results.append(
+                        ProbeResult(
+                            parameter=param_name,
+                            probe_type=f"Time-Based SQLi ({probe_label})",
+                            probe_value=probe,
+                            status_code=0,
+                            response_time=round(resp_time, 4),
+                            response_size=0,
+                            size_delta=-baseline.response_size,
+                            time_delta=round(resp_time - baseline.response_time, 4),
+                            db_error_matched=None,
+                            heuristics=heuristics,
+                            anomaly_detected=True,
+                        )
+                    )
+
         anomalies = [r for r in results if r.anomaly_detected]
         report = AssessmentReport(
             target_url=target_url,
@@ -371,6 +534,12 @@ def parse_arguments() -> argparse.Namespace:
         help="Per-request timeout in seconds (default: 8)",
     )
     parser.add_argument(
+        "--retries",
+        type=int,
+        default=2,
+        help="Number of retries on request timeout (default: 2)",
+    )
+    parser.add_argument(
         "--output", "-o",
         type=str,
         default="assessment_report.json",
@@ -406,7 +575,7 @@ def main() -> None:
     if args.allowed_hosts:
         allowed.update(args.allowed_hosts)
 
-    engine = ScannerEngine(allowed_hosts=allowed, timeout=args.timeout)
+    engine = ScannerEngine(allowed_hosts=allowed, timeout=args.timeout, retries=args.retries)
     report = engine.execute_assessment(target)
 
     if report:
