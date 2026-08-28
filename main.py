@@ -5,6 +5,7 @@ import logging
 import re
 import sys
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
@@ -138,6 +139,18 @@ class ProbeResult:
     raw_request: Optional[str] = None
     raw_response_snippet: Optional[str] = None
 
+@dataclass
+class UnionEvidence:
+    parameter: str
+    detected: bool = False
+    confidence: str = "None"
+    candidate_column_count: Optional[int] = None
+    marker_reflected: bool = False
+    response_changed: bool = False
+    reproducible: bool = False
+    database_error: Optional[str] = None
+    reason: str = ""
+
 
 @dataclass
 class AssessmentReport:
@@ -148,6 +161,104 @@ class AssessmentReport:
     anomalies_found: int
     results: List[Dict[str, Any]] = field(default_factory=list)
 
+class UnionDetector:
+    def __init__(
+            self,
+            send_request,
+            detect_db_errors,
+            similarity_threshold: float = 0.70,
+            max_union_columns: int = 10,
+    ):
+
+        if max_union_columns < 1:
+            raise ValueError("max_union_columns must be at least 1")
+
+        if not 0.0 <= similarity_threshold <= 1.0:
+            raise ValueError("similarity_threshold must be between 0.0 and 1.0")
+
+        self.send_request = send_request
+        self.detect_db_errors = detect_db_errors
+        self.similarity_threshold = similarity_threshold
+        self.max_union_columns = max_union_columns
+
+    def _generate_marker(self) -> str:
+        """
+            Generate a unique marker string for injection testing.
+        """
+        return f"SQLTEST_{uuid.uuid4().hex[:12].upper()}"
+
+    def _build_test_parameters(
+            self,
+            parameters: Dict[str, Any],
+            parameter: str,
+            test_value: str
+    ) -> Dict[str, Any]:
+        """
+        Create a copy of the request parameters with only the selected parameter replaced by the test value.
+        """
+
+        if parameter not in parameters:
+            raise ValueError(
+                f"Parameter '{parameter}' not found in the provided parameters."
+            )
+
+        test_params = dict(parameters)
+        test_params[parameter] = test_value
+
+        return test_params
+
+    def _analyze_response(
+            self,
+            baseline: Baseline,
+            response: requests.Response,
+            marker: str
+    ) -> Dict[str, Any]:
+        """
+        Analyze a Union test response against the baseline
+        """
+        body = response.text
+        marker_reflected = marker in body
+
+        similarity = calculate_similarity_ratio(
+            baseline.body,
+            body,
+        )
+
+        database_error = self.detect_db_errors(body)
+
+        response_changed = (
+            response.status_code != baseline.status_code
+            or abs(len(body) - baseline.response_size) > 0
+            or similarity < self.similarity_threshold
+        )
+
+        database_error = self.detect_db_errors(body)
+
+        return {
+            "marker_reflected": marker_reflected,
+            "response_changed": response_changed,
+            "similarity": similarity,
+            "size_delta": len(body) - baseline.response_size,
+            "database_error": database_error,
+        }
+
+
+    def assess(
+            self,
+            base_url: str,
+            parameter: str,
+            original_value: str,
+            baseline: Baseline,
+    ) -> UnionEvidence:
+        """
+        Assess a parameter for potential UNION-based SQL injection.
+        """
+
+        evidence = UnionEvidence(
+            parameter=parameter
+            )
+
+        return evidence
 
 class ScannerEngine:
     def __init__(
