@@ -1,69 +1,126 @@
 # SQL Auditor (SQL Assessment Engine)
 
-**Web Application Differential Security Assessment Engine**
+**Web Application Differential & Time-Based Security Assessment Engine**
 
-A Python-based security auditing tool designed for defensive analysis and authorized testing of web applications. It uses differential analysis and heuristic evaluation to detect anomalies that may indicate SQL injection (SQLi) vulnerabilities.
+A Python-based security auditing tool designed for defensive analysis and authorized testing of web applications. It uses multi-vector differential analysis, time-delay verification, and heuristic evaluation to detect anomalies that may indicate SQL injection (SQLi) vulnerabilities.
 
 > [!CAUTION]
 > **LEGAL & ETHICAL USE NOTICE**
 > This tool is intended exclusively for authorized auditing, defensive analysis, and testing of systems you own or have explicit, documented permission to test. Unauthorized scanning of third-party systems is illegal and strictly prohibited.
 
-## Features
+---
 
-*   **Baseline Establishment:** Evaluates the target URL's normal behavior (status code, response time, response size) before running probes.
-*   **Database Error Detection:** Matches response bodies against known error signatures for MySQL, PostgreSQL, Microsoft SQL Server, Oracle, and SQLite.
-*   **Heuristic Analysis:** Detects anomalies based on syntax errors, status code divergence, response size changes, time delays, and content similarity drops.
-*   **Boolean Differential Testing:** Evaluates TRUE vs. FALSE logic conditions to identify blind SQL injection vulnerabilities.
-*   **Detailed JSON Reporting:** Generates comprehensive assessment reports in JSON format for further integration and analysis.
+## Key Features
+
+*   **Baseline Benchmark:** Establishes normal target HTTP metrics (status code, latency, content length, body structure) prior to testing.
+*   **Comprehensive Error Signature Matching:** Detects database error leaks across:
+    *   MySQL / MariaDB
+    *   PostgreSQL
+    *   Microsoft SQL Server
+    *   Oracle
+    *   SQLite
+    *   IBM DB2
+    *   Generic SQL Engine Leaks
+*   **Multi-Vector Syntax Probes:** Probes boundary handling using quotes, backticks, parenthesis closures, comment terminators (`--`, `/**/`), and arithmetic expressions.
+*   **Boolean Differential Testing:** Compares paired TRUE vs. FALSE logic states (numeric, string quote, double quote, parenthesis, OR conditions) to uncover boolean-based blind vulnerabilities.
+*   **Time-Based Blind SQLi Detection:** Sends database-specific sleep payloads (MySQL, PostgreSQL, MSSQL, Oracle) with **two-stage verification** to filter out transient network jitter.
+*   **Configurable Heuristics:** Customizable thresholds for size divergence and content similarity comparisons via `difflib.SequenceMatcher`.
+*   **Detailed JSON Reporting & Debug Logging:** Captures raw requests, response snippets, deltas, and heuristic scores in a structured JSON report, with optional verbose (`-v`) terminal debugging.
+
+---
 
 ## Requirements
 
 * Python 3.7+
 * `requests>=2.31.0`
 
+---
+
 ## Installation
 
-1. Clone this repository or download the source code.
-2. Install the required dependencies using `pip`:
+1. Clone this repository:
+   ```bash
+   git clone https://github.com/I-nayan7061/sql-auditor.git
+   cd sql-auditor
+   ```
 
-```bash
-pip install -r requirements.txt
-```
+2. Install dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+---
 
 ## Usage
 
-By default, the tool restricts scanning to local environments (`localhost`, `127.0.0.1`, `::1`). To scan other authorized remote hosts, you must explicitly whitelist them using the `--allow-host` parameter.
+By default, scanning is restricted to local environments (`localhost`, `127.0.0.1`, `::1`). To scan other authorized hosts, whitelist them with `--allow-host`.
 
-### Basic Example
+### Basic Assessment
 
 ```bash
 python main.py --target "http://localhost:8000/api/users?id=1"
 ```
 
-You will be prompted to confirm that you have explicit permission to test the target. You can bypass this prompt for automation by using the `--confirm-authorized` flag.
+### Automated Run with Legal Confirmation
+
+Bypass the interactive authorization prompt using `--confirm-authorized`:
 
 ```bash
 python main.py -t "http://localhost:8000/api/users?id=1" --confirm-authorized
 ```
 
-### Whitelisting Remote Hosts
-
-If you have permission to test a remote domain, add it to the allowed list:
+### Whitelisting Remote Authorized Targets
 
 ```bash
 python main.py -t "https://staging.example.com/search?q=test" --allow-host "staging.example.com" --confirm-authorized
 ```
 
-### Command Line Arguments
+### Verbose Mode & Custom Heuristic Thresholds
 
-*   `-t, --target`: Target URL with query parameters to audit. (If omitted, the script will prompt for it interactively).
-*   `--allow-host`: Explicitly whitelist additional authorized domain/IP for assessment. Can be specified multiple times.
-*   `--timeout`: Per-request timeout in seconds (default: 8).
-*   `-o, --output`: Path to output JSON report file (default: `assessment_report.json`).
-*   `--confirm-authorized`: Confirm explicit legal authorization to audit the target without prompting.
+```bash
+python main.py -t "http://localhost:8000/products?id=10" \
+  --confirm-authorized \
+  -v \
+  --retries 3 \
+  --timeout 10 \
+  --size-threshold 0.40 \
+  --similarity-threshold 0.65 \
+  -o custom_report.json
+```
 
-## Output
+---
 
-The engine prints a live summary to the console, flagging any anomalies (such as parameter logic deviations or database errors) detected during the scan. 
+## Command-Line Options
 
-Simultaneously, a detailed report containing full heuristics, time deltas, and probe results is saved to `assessment_report.json` (or the custom path specified by `-o`).
+| Option | Shorthand | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--target` | `-t` | `None` | Target URL with query parameters to audit (prompts if omitted). |
+| `--allow-host` | | `localhost, 127.0.0.1, ::1` | Whitelist additional authorized domains/IPs (repeatable). |
+| `--timeout` | | `8` | Per-request timeout in seconds. |
+| `--retries` | | `2` | Number of retries on request timeout. |
+| `--verbose` | `-v` | `False` | Enable debug logging including raw HTTP request URLs and response previews. |
+| `--size-threshold` | | `0.35` | Size divergence ratio threshold for anomaly detection. |
+| `--similarity-threshold`| | `0.70` | Content similarity ratio below which an anomaly is flagged. |
+| `--output` | `-o` | `assessment_report.json` | Path to save the JSON assessment report. |
+| `--confirm-authorized`| | `False` | Confirm explicit legal authorization without interactive prompt. |
+
+---
+
+## Report & Output
+
+The scanner provides real-time terminal output flagging anomalies:
+
+```text
+======================================================================
+SQL ASSESSMENT REPORT FOR: http://localhost:8000/api/users?id=1
+Total Probes:       21
+Anomalies Flagged:  2
+======================================================================
+[NORMAL]  [id] Syntax Probe (Single Quote)    | HTTP: 200 | Delta: +0B
+[ANOMALY] [id] Boolean Differential (...)     | HTTP: 200 | Delta: +240B
+[ANOMALY] [id] Time-Based SQLi (MySQL Sleep)  | HTTP: 200 | Delta: +0B
+```
+
+A detailed JSON report (`assessment_report.json`) is generated containing:
+* Baseline metrics (`status_code`, `response_time`, `response_size`)
+* Probe-by-probe breakdown (`heuristics`, `raw_request`, `raw_response_snippet`, `db_error_matched`, deltas)
