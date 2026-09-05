@@ -90,6 +90,10 @@ DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
 }
 
 
+def calculate_similarity_ratio(text_a: str, text_b: str) -> float:
+    return difflib.SequenceMatcher(None, text_a, text_b).quick_ratio()
+
+
 @dataclass
 class Baseline:
     status_code: int
@@ -108,6 +112,8 @@ class HeuristicScore:
     timed_out: bool = False
     content_similarity_ratio: float = 1.0
     boolean_differential_confirmed: bool = False
+    size_divergence_threshold: float = 0.35
+    similarity_threshold: float = 0.70
 
     @property
     def is_anomaly(self) -> bool:
@@ -115,11 +121,10 @@ class HeuristicScore:
             self.syntax_error_detected
             or self.boolean_differential_confirmed
             or self.time_delay_confirmed
-            or self.time_delay_detected
-            or self.timed_out
+            or (self.timed_out and self.time_delay_confirmed)
             or self.status_code_changed
-            or self.size_divergence_ratio > 0.35
-            or self.content_similarity_ratio < 0.70
+            or self.size_divergence_ratio > self.size_divergence_threshold
+            or self.content_similarity_ratio < self.similarity_threshold
         )
 
 
@@ -232,8 +237,6 @@ class UnionDetector:
             or similarity < self.similarity_threshold
         )
 
-        database_error = self.detect_db_errors(body)
-
         return {
             "marker_reflected": marker_reflected,
             "response_changed": response_changed,
@@ -242,22 +245,80 @@ class UnionDetector:
             "database_error": database_error,
         }
 
-
     def assess(
             self,
             base_url: str,
             parameter: str,
             original_value: str,
             baseline: Baseline,
+            parameters: Optional[Dict[str, Any]] = None,
     ) -> UnionEvidence:
         """
         Assess a parameter for potential UNION-based SQL injection.
+        Iteratively tests column enumeration and non-destructive marker reflection.
         """
+        test_params = dict(parameters) if parameters else {parameter: original_value}
+        if parameter not in test_params:
+            test_params[parameter] = original_value
 
-        evidence = UnionEvidence(
-            parameter=parameter
-            )
+        is_numeric = original_value.isdigit()
+        evidence = UnionEvidence(parameter=parameter)
 
+        contexts = []
+        if is_numeric:
+            contexts.append(("-1 UNION SELECT ", "-- -"))
+            contexts.append((f"{original_value} UNION SELECT ", "-- -"))
+        else:
+            contexts.append((f"-1' UNION SELECT ", "-- -"))
+            contexts.append((f"{original_value}' UNION SELECT ", "-- -"))
+
+        for col_count in range(1, self.max_union_columns + 1):
+            for prefix, suffix in contexts:
+                marker = self._generate_marker()
+                cols = [f"'{marker}'"] + ["NULL"] * (col_count - 1)
+                payload = f"{prefix}{','.join(cols)}{suffix}"
+
+                try:
+                    injected_params = self._build_test_parameters(test_params, parameter, payload)
+                except ValueError:
+                    continue
+
+                resp, _ = self.send_request(base_url, params=injected_params)
+                if resp is None:
+                    continue
+
+                analysis = self._analyze_response(baseline, resp, marker)
+
+                if analysis["marker_reflected"]:
+                    # Two-stage confirmation with a second independent marker
+                    confirm_marker = self._generate_marker()
+                    confirm_cols = [f"'{confirm_marker}'"] + ["NULL"] * (col_count - 1)
+                    confirm_payload = f"{prefix}{','.join(confirm_cols)}{suffix}"
+                    confirm_params = self._build_test_parameters(test_params, parameter, confirm_payload)
+                    confirm_resp, _ = self.send_request(base_url, params=confirm_params)
+
+                    reproducible = False
+                    if confirm_resp is not None and confirm_marker in confirm_resp.text:
+                        reproducible = True
+
+                    evidence.detected = True
+                    evidence.confidence = "High" if reproducible else "Medium"
+                    evidence.candidate_column_count = col_count
+                    evidence.marker_reflected = True
+                    evidence.response_changed = True
+                    evidence.reproducible = reproducible
+                    evidence.database_error = analysis["database_error"]
+                    evidence.reason = (
+                        f"Probe marker reflected in response with {col_count} UNION column(s) "
+                        f"(Reproducible: {reproducible})."
+                    )
+                    return evidence
+
+                if analysis["database_error"] and not evidence.database_error:
+                    evidence.database_error = analysis["database_error"]
+                    evidence.response_changed = True
+
+        evidence.reason = "No UNION-based SQL injection detected."
         return evidence
 
 class ScannerEngine:
@@ -347,7 +408,8 @@ class ScannerEngine:
                     error,
                 )
                 logger.debug("<< HTTP Request Failed (Timeout): GET %s after %d attempts", full_req_url, attempts)
-                return None, 0.0
+                elapsed_timeout = float(req_timeout * attempts)
+                return None, elapsed_timeout
             except requests.RequestException as error:
                 logger.error("Request failure on %s: %s", url, error)
                 logger.debug("<< HTTP Request Failed (Exception): GET %s | Error: %s", full_req_url, error)
@@ -357,6 +419,19 @@ class ScannerEngine:
         response, resp_time = self.send_request(url)
         if response is None:
             return None
+
+        # Stability check against intrinsic dynamic content fluctuations
+        second_resp, _ = self.send_request(url)
+        if second_resp is not None:
+            stability = self.calculate_similarity_ratio(response.text, second_resp.text)
+            if stability < self.similarity_threshold:
+                logger.warning(
+                    "Target page exhibits dynamic content / fluctuations (Stability: %.2f%%). "
+                    "Calibrating similarity threshold to suppress false positives.",
+                    stability * 100,
+                )
+                self.similarity_threshold = min(self.similarity_threshold, max(0.20, stability - 0.15))
+                self.size_divergence_threshold = max(self.size_divergence_threshold, 0.60)
 
         return Baseline(
             status_code=response.status_code,
@@ -374,7 +449,7 @@ class ScannerEngine:
 
     @staticmethod
     def calculate_similarity_ratio(text_a: str, text_b: str) -> float:
-        return difflib.SequenceMatcher(None, text_a, text_b).quick_ratio()
+        return calculate_similarity_ratio(text_a, text_b)
 
     def evaluate_heuristics(
         self,
@@ -405,6 +480,8 @@ class ScannerEngine:
             timed_out=timed_out,
             content_similarity_ratio=round(similarity, 4),
             boolean_differential_confirmed=boolean_divergence,
+            size_divergence_threshold=self.size_divergence_threshold,
+            similarity_threshold=self.similarity_threshold,
         )
         return heuristics, db_error
 
@@ -455,7 +532,7 @@ class ScannerEngine:
             ("Comment Termination", "'--"),
             ("Inline Comment", "/**/"),
             ("Escaped Quote", "\\'"),
-            ("Arithmetic Expression", "1-0"),
+            ("Arithmetic Expression", "ARITHMETIC_PROBE"),
         ]
 
         boolean_probes = [
@@ -477,12 +554,30 @@ class ScannerEngine:
             ("Parenthesis Sleep Probe", "') OR (SELECT SLEEP(5))=0--", 5.0),
         ]
 
+        union_detector = UnionDetector(
+            send_request=self.send_request,
+            detect_db_errors=self.detect_db_errors,
+            similarity_threshold=self.similarity_threshold,
+            max_union_columns=10,
+        )
+
         results: List[ProbeResult] = []
 
         for param_name, orig_val in test_params.items():
             for probe_label, probe in syntax_probes:
                 injected = dict(test_params)
-                injected[param_name] = f"{orig_val}{probe}"
+                if probe == "ARITHMETIC_PROBE":
+                    if orig_val.isdigit():
+                        num = int(orig_val)
+                        injected[param_name] = f"{num + 1}-1"
+                        probe_display = f"{num + 1}-1"
+                    else:
+                        injected[param_name] = f"{orig_val}+0"
+                        probe_display = "+0"
+                else:
+                    injected[param_name] = f"{orig_val}{probe}"
+                    probe_display = probe
+
                 resp, resp_time = self.send_request(base_url, params=injected)
 
                 if resp is None:
@@ -499,7 +594,7 @@ class ScannerEngine:
                     ProbeResult(
                         parameter=param_name,
                         probe_type=f"Syntax Probe ({probe_label})",
-                        probe_value=probe,
+                        probe_value=probe_display,
                         status_code=resp.status_code,
                         response_time=round(resp_time, 4),
                         response_size=len(resp.content),
@@ -604,7 +699,7 @@ class ScannerEngine:
                         baseline,
                         resp,
                         resp_time,
-                        time_delay_detected=time_confirmed,
+                        time_delay_detected=delay_detected,
                         time_delay_confirmed=time_confirmed,
                         timed_out=timed_out,
                     )
@@ -626,11 +721,13 @@ class ScannerEngine:
                             raw_response_snippet=resp.text[:300],
                         )
                     )
-                elif time_confirmed:
+                else:
                     heuristics = HeuristicScore(
                         time_delay_detected=True,
-                        time_delay_confirmed=True,
+                        time_delay_confirmed=time_confirmed,
                         timed_out=True,
+                        size_divergence_threshold=self.size_divergence_threshold,
+                        similarity_threshold=self.similarity_threshold,
                     )
                     results.append(
                         ProbeResult(
@@ -644,11 +741,43 @@ class ScannerEngine:
                             time_delta=round(resp_time - baseline.response_time, 4),
                             db_error_matched=None,
                             heuristics=heuristics,
-                            anomaly_detected=True,
+                            anomaly_detected=time_confirmed,
                             raw_request=raw_req_str,
                             raw_response_snippet="[Request Timed Out on All Retries]",
                         )
                     )
+
+            # Defensive UNION technique assessment
+            evidence = union_detector.assess(
+                base_url=base_url,
+                parameter=param_name,
+                original_value=orig_val,
+                baseline=baseline,
+                parameters=test_params,
+            )
+            union_heuristics = HeuristicScore(
+                syntax_error_detected=bool(evidence.database_error),
+                boolean_differential_confirmed=evidence.detected,
+                size_divergence_threshold=self.size_divergence_threshold,
+                similarity_threshold=self.similarity_threshold,
+            )
+            results.append(
+                ProbeResult(
+                    parameter=param_name,
+                    probe_type="UNION Technique Assessment",
+                    probe_value=f"Cols: {evidence.candidate_column_count or 'None'} | Reflected: {evidence.marker_reflected}",
+                    status_code=baseline.status_code,
+                    response_time=round(baseline.response_time, 4),
+                    response_size=baseline.response_size,
+                    size_delta=0,
+                    time_delta=0.0,
+                    db_error_matched=evidence.database_error,
+                    heuristics=union_heuristics,
+                    anomaly_detected=evidence.detected,
+                    raw_request=f"UNION assessment on parameter '{param_name}' (up to {union_detector.max_union_columns} cols)",
+                    raw_response_snippet=evidence.reason,
+                )
+            )
 
         anomalies = [r for r in results if r.anomaly_detected]
         report = AssessmentReport(
