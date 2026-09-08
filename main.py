@@ -1,7 +1,9 @@
 import argparse
 import difflib
+import html
 import json
 import logging
+import math
 import re
 import sys
 import time
@@ -36,7 +38,20 @@ DEFAULT_ALLOWED_HOSTS: Set[str] = {
     "::1",
 }
 
-# High-precision database error signatures (excluding loose patterns like 'internal server error' to prevent false positives)
+
+def normalize_host(host_input: str) -> str:
+    """Extract and normalize host/IP from various input formats (URLs, domains with ports)."""
+    trimmed = host_input.strip()
+    if not trimmed:
+        return ""
+    if "://" not in trimmed:
+        trimmed = f"http://{trimmed}"
+    parsed = urlparse(trimmed)
+    hostname = parsed.hostname
+    return hostname.lower() if hostname else host_input.strip().lower()
+
+
+# High-precision database error signatures
 DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
     "MySQL / MariaDB": [
         r"you have an error in your sql syntax",
@@ -91,6 +106,7 @@ DATABASE_ERROR_SIGNATURES: Dict[str, List[str]] = {
 
 
 def calculate_similarity_ratio(text_a: str, text_b: str) -> float:
+    """Compute structural text similarity using SequenceMatcher."""
     return difflib.SequenceMatcher(None, text_a, text_b).quick_ratio()
 
 
@@ -100,6 +116,8 @@ class Baseline:
     response_time: float
     response_size: int
     body: str
+    jitter_std_dev: float = 0.0
+    stability_ratio: float = 1.0
 
 
 @dataclass
@@ -144,6 +162,7 @@ class ProbeResult:
     raw_request: Optional[str] = None
     raw_response_snippet: Optional[str] = None
 
+
 @dataclass
 class UnionEvidence:
     parameter: str
@@ -166,18 +185,19 @@ class AssessmentReport:
     anomalies_found: int
     results: List[Dict[str, Any]] = field(default_factory=list)
 
-class UnionDetector:
-    def __init__(
-            self,
-            send_request,
-            detect_db_errors,
-            similarity_threshold: float = 0.70,
-            max_union_columns: int = 10,
-    ):
 
+class UnionDetector:
+    """Non-destructive UNION assessment for column discovery and marker reflection."""
+
+    def __init__(
+        self,
+        send_request,
+        detect_db_errors,
+        similarity_threshold: float = 0.70,
+        max_union_columns: int = 10,
+    ):
         if max_union_columns < 1:
             raise ValueError("max_union_columns must be at least 1")
-
         if not 0.0 <= similarity_threshold <= 1.0:
             raise ValueError("similarity_threshold must be between 0.0 and 1.0")
 
@@ -187,53 +207,34 @@ class UnionDetector:
         self.max_union_columns = max_union_columns
 
     def _generate_marker(self) -> str:
-        """
-            Generate a unique marker string for injection testing.
-        """
-        return f"SQLTEST_{uuid.uuid4().hex[:12].upper()}"
+        return f"SQLTEST_{uuid.uuid4().hex[:10].upper()}"
 
     def _build_test_parameters(
-            self,
-            parameters: Dict[str, Any],
-            parameter: str,
-            test_value: str
+        self,
+        parameters: Dict[str, Any],
+        parameter: str,
+        test_value: str,
     ) -> Dict[str, Any]:
-        """
-        Create a copy of the request parameters with only the selected parameter replaced by the test value.
-        """
-
         if parameter not in parameters:
-            raise ValueError(
-                f"Parameter '{parameter}' not found in the provided parameters."
-            )
-
+            raise ValueError(f"Parameter '{parameter}' not found in parameters.")
         test_params = dict(parameters)
         test_params[parameter] = test_value
-
         return test_params
 
     def _analyze_response(
-            self,
-            baseline: Baseline,
-            response: requests.Response,
-            marker: str
+        self,
+        baseline: Baseline,
+        response: requests.Response,
+        marker: str,
     ) -> Dict[str, Any]:
-        """
-        Analyze a Union test response against the baseline
-        """
         body = response.text
         marker_reflected = marker in body
-
-        similarity = calculate_similarity_ratio(
-            baseline.body,
-            body,
-        )
-
+        similarity = calculate_similarity_ratio(baseline.body, body)
         database_error = self.detect_db_errors(body)
 
         response_changed = (
             response.status_code != baseline.status_code
-            or abs(len(body) - baseline.response_size) > 0
+            or abs(len(body) - baseline.response_size) > 20
             or similarity < self.similarity_threshold
         )
 
@@ -246,17 +247,13 @@ class UnionDetector:
         }
 
     def assess(
-            self,
-            base_url: str,
-            parameter: str,
-            original_value: str,
-            baseline: Baseline,
-            parameters: Optional[Dict[str, Any]] = None,
+        self,
+        base_url: str,
+        parameter: str,
+        original_value: str,
+        baseline: Baseline,
+        parameters: Optional[Dict[str, Any]] = None,
     ) -> UnionEvidence:
-        """
-        Assess a parameter for potential UNION-based SQL injection.
-        Iteratively tests column enumeration and non-destructive marker reflection.
-        """
         test_params = dict(parameters) if parameters else {parameter: original_value}
         if parameter not in test_params:
             test_params[parameter] = original_value
@@ -269,7 +266,7 @@ class UnionDetector:
             contexts.append(("-1 UNION SELECT ", "-- -"))
             contexts.append((f"{original_value} UNION SELECT ", "-- -"))
         else:
-            contexts.append((f"-1' UNION SELECT ", "-- -"))
+            contexts.append(("-1' UNION SELECT ", "-- -"))
             contexts.append((f"{original_value}' UNION SELECT ", "-- -"))
 
         for col_count in range(1, self.max_union_columns + 1):
@@ -290,16 +287,16 @@ class UnionDetector:
                 analysis = self._analyze_response(baseline, resp, marker)
 
                 if analysis["marker_reflected"]:
-                    # Two-stage confirmation with a second independent marker
+                    # Two-stage confirmation with an independent randomized marker
                     confirm_marker = self._generate_marker()
                     confirm_cols = [f"'{confirm_marker}'"] + ["NULL"] * (col_count - 1)
                     confirm_payload = f"{prefix}{','.join(confirm_cols)}{suffix}"
                     confirm_params = self._build_test_parameters(test_params, parameter, confirm_payload)
                     confirm_resp, _ = self.send_request(base_url, params=confirm_params)
 
-                    reproducible = False
-                    if confirm_resp is not None and confirm_marker in confirm_resp.text:
-                        reproducible = True
+                    reproducible = (
+                        confirm_resp is not None and confirm_marker in confirm_resp.text
+                    )
 
                     evidence.detected = True
                     evidence.confidence = "High" if reproducible else "Medium"
@@ -309,7 +306,7 @@ class UnionDetector:
                     evidence.reproducible = reproducible
                     evidence.database_error = analysis["database_error"]
                     evidence.reason = (
-                        f"Probe marker reflected in response with {col_count} UNION column(s) "
+                        f"Non-destructive probe marker reflected in response with {col_count} UNION column(s) "
                         f"(Reproducible: {reproducible})."
                     )
                     return evidence
@@ -318,8 +315,9 @@ class UnionDetector:
                     evidence.database_error = analysis["database_error"]
                     evidence.response_changed = True
 
-        evidence.reason = "No UNION-based SQL injection detected."
+        evidence.reason = "No UNION-based SQL injection indicators detected."
         return evidence
+
 
 class ScannerEngine:
     def __init__(
@@ -329,9 +327,10 @@ class ScannerEngine:
         retries: int = 2,
         size_divergence_threshold: float = 0.35,
         similarity_threshold: float = 0.70,
-        user_agent: str = "SQLAssessmentEngine/3.0 (SQL Injection Audit Framework)",
+        user_agent: str = "SQLAssessmentEngine/3.5 (Security Audit Framework)",
     ):
-        self.allowed_hosts = set(allowed_hosts) if allowed_hosts else set(DEFAULT_ALLOWED_HOSTS)
+        raw_allowed = allowed_hosts if allowed_hosts else DEFAULT_ALLOWED_HOSTS
+        self.allowed_hosts = {normalize_host(h) for h in raw_allowed if normalize_host(h)}
         self.timeout = timeout
         self.retries = retries
         self.size_divergence_threshold = size_divergence_threshold
@@ -354,8 +353,7 @@ class ScannerEngine:
         return bool(parsed.scheme in ("http", "https") and parsed.netloc)
 
     def is_target_allowed(self, url: str) -> bool:
-        parsed = urlparse(url)
-        hostname = parsed.hostname
+        hostname = normalize_host(url)
         return hostname in self.allowed_hosts
 
     def send_request(
@@ -367,7 +365,6 @@ class ScannerEngine:
         req_timeout = timeout if timeout is not None else self.timeout
         attempts = 0
 
-        # Construct raw request string for debug logging
         param_str = f"?{urlencode(params)}" if params else ""
         full_req_url = f"{url}{param_str}"
         logger.debug(">> HTTP Request: GET %s (timeout: %ds)", full_req_url, req_timeout)
@@ -378,7 +375,6 @@ class ScannerEngine:
                 response = self.session.get(url, params=params, timeout=req_timeout)
                 response_time = time.perf_counter() - start_time
 
-                # Log raw HTTP response details
                 resp_preview = response.text[:250].replace("\r", " ").replace("\n", " ")
                 logger.debug(
                     "<< HTTP Response: GET %s -> Status: %d | Latency: %.4fs | Size: %dB | Preview: %r",
@@ -415,29 +411,49 @@ class ScannerEngine:
                 logger.debug("<< HTTP Request Failed (Exception): GET %s | Error: %s", full_req_url, error)
                 return None, 0.0
 
-    def establish_baseline(self, url: str) -> Optional[Baseline]:
-        response, resp_time = self.send_request(url)
-        if response is None:
+    def establish_baseline(self, url: str, sample_count: int = 3) -> Optional[Baseline]:
+        """Establish multi-sample statistical baseline to measure natural jitter and dynamic content stability."""
+        samples: List[Tuple[requests.Response, float]] = []
+
+        for i in range(sample_count):
+            resp, resp_time = self.send_request(url)
+            if resp is not None:
+                samples.append((resp, resp_time))
+            time.sleep(0.1)
+
+        if not samples:
             return None
 
-        # Stability check against intrinsic dynamic content fluctuations
-        second_resp, _ = self.send_request(url)
-        if second_resp is not None:
-            stability = self.calculate_similarity_ratio(response.text, second_resp.text)
-            if stability < self.similarity_threshold:
+        latencies = [s[1] for s in samples]
+        avg_latency = sum(latencies) / len(latencies)
+        variance = sum((l - avg_latency) ** 2 for l in latencies) / max(len(latencies), 1)
+        std_dev = math.sqrt(variance)
+
+        primary_resp, _ = samples[0]
+        stability_ratio = 1.0
+
+        if len(samples) > 1:
+            stability_scores = [
+                calculate_similarity_ratio(primary_resp.text, s[0].text) for s in samples[1:]
+            ]
+            stability_ratio = min(stability_scores)
+
+            if stability_ratio < self.similarity_threshold:
                 logger.warning(
                     "Target page exhibits dynamic content / fluctuations (Stability: %.2f%%). "
                     "Calibrating similarity threshold to suppress false positives.",
-                    stability * 100,
+                    stability_ratio * 100,
                 )
-                self.similarity_threshold = min(self.similarity_threshold, max(0.20, stability - 0.15))
+                self.similarity_threshold = min(self.similarity_threshold, max(0.20, stability_ratio - 0.15))
                 self.size_divergence_threshold = max(self.size_divergence_threshold, 0.60)
 
         return Baseline(
-            status_code=response.status_code,
-            response_time=resp_time,
-            response_size=len(response.content),
-            body=response.text,
+            status_code=primary_resp.status_code,
+            response_time=round(avg_latency, 4),
+            response_size=len(primary_resp.content),
+            body=primary_resp.text,
+            jitter_std_dev=round(std_dev, 4),
+            stability_ratio=round(stability_ratio, 4),
         )
 
     def detect_db_errors(self, body: str) -> Optional[str]:
@@ -494,21 +510,23 @@ class ScannerEngine:
             logger.error(
                 "Scope Error: Target '%s' is not in authorized list (%s).",
                 target_url,
-                ", ".join(self.allowed_hosts),
+                ", ".join(sorted(self.allowed_hosts)),
             )
             return None
 
         logger.info("Connecting to target to establish benchmark baseline...")
-        baseline = self.establish_baseline(target_url)
+        baseline = self.establish_baseline(target_url, sample_count=3)
         if not baseline:
             logger.error("Failed to establish baseline: Target unreachable.")
             return None
 
         logger.info(
-            "Baseline Established: HTTP %d | %d bytes | Latency: %.4fs",
+            "Baseline Established: HTTP %d | %d bytes | Latency: %.4fs (±%.4fs) | Stability: %.2f%%",
             baseline.status_code,
             baseline.response_size,
             baseline.response_time,
+            baseline.jitter_std_dev,
+            baseline.stability_ratio * 100,
         )
 
         parsed_url = urlparse(target_url)
@@ -655,7 +673,11 @@ class ScannerEngine:
             for probe_label, probe, expected_delay in time_probes:
                 injected = dict(test_params)
                 injected[param_name] = f"{orig_val}{probe}"
-                resp, resp_time = self.send_request(base_url, params=injected)
+
+                # Dynamically calculate timeout to prevent premature timeouts on slow baselines
+                probe_timeout = max(self.timeout, int(baseline.response_time + expected_delay + 4))
+
+                resp, resp_time = self.send_request(base_url, params=injected, timeout=probe_timeout)
 
                 delay_threshold = expected_delay * 0.7
                 delay_detected = False
@@ -669,11 +691,13 @@ class ScannerEngine:
 
                 if delay_detected:
                     logger.info(
-                        "Potential time delay detected for %s (%s). Verifying against network variance...",
+                        "Potential time delay detected for %s (%s). Verifying against network jitter...",
                         param_name,
                         probe_label,
                     )
-                    conf_resp, conf_time = self.send_request(base_url, params=injected)
+                    conf_resp, conf_time = self.send_request(
+                        base_url, params=injected, timeout=probe_timeout
+                    )
                     if conf_resp is not None:
                         if (conf_time - baseline.response_time) >= delay_threshold:
                             time_confirmed = True
@@ -747,7 +771,7 @@ class ScannerEngine:
                         )
                     )
 
-            # Defensive UNION technique assessment
+            # Defensive non-destructive UNION assessment
             evidence = union_detector.assess(
                 base_url=base_url,
                 parameter=param_name,
@@ -787,6 +811,8 @@ class ScannerEngine:
                 "status_code": baseline.status_code,
                 "response_time": round(baseline.response_time, 4),
                 "response_size": baseline.response_size,
+                "jitter_std_dev": baseline.jitter_std_dev,
+                "stability_ratio": baseline.stability_ratio,
             },
             probes_run=len(results),
             anomalies_found=len(anomalies),
@@ -796,9 +822,224 @@ class ScannerEngine:
         return report
 
 
+def generate_html_report(report: AssessmentReport, output_path: str) -> None:
+    """Generate a clean, standalone, responsive HTML report."""
+    scan_date = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(report.scan_timestamp))
+    anomaly_rows = []
+
+    for i, item in enumerate(report.results, 1):
+        is_anomaly = item["anomaly_detected"]
+        badge_class = "badge-danger" if is_anomaly else "badge-success"
+        badge_text = "ANOMALY" if is_anomaly else "NORMAL"
+        error_html = f"<div class='db-error'><strong>Error:</strong> {html.escape(item['db_error_matched'])}</div>" if item.get("db_error_matched") else ""
+        raw_req = html.escape(item.get("raw_request") or "N/A")
+        raw_resp = html.escape(item.get("raw_response_snippet") or "N/A")
+
+        row = f"""
+        <tr class="{'row-anomaly' if is_anomaly else ''}">
+            <td>{i}</td>
+            <td><code>{html.escape(item['parameter'])}</code></td>
+            <td>{html.escape(item['probe_type'])}</td>
+            <td><code>{html.escape(item['probe_value'])}</code></td>
+            <td><span class="badge {badge_class}">{badge_text}</span></td>
+            <td>HTTP {item['status_code']}</td>
+            <td>{item['size_delta']:+d} B</td>
+            <td>{item['response_time']:.3f}s</td>
+            <td>
+                <details>
+                    <summary>View Details</summary>
+                    <div class="details-pane">
+                        {error_html}
+                        <div><strong>Raw Request:</strong><pre>{raw_req}</pre></div>
+                        <div><strong>Response Snippet:</strong><pre>{raw_resp}</pre></div>
+                    </div>
+                </details>
+            </td>
+        </tr>
+        """
+        anomaly_rows.append(row)
+
+    html_content = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SQL Assessment Report - {html.escape(report.target_url)}</title>
+    <style>
+        :root {{
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --text-color: #f8fafc;
+            --text-muted: #94a3b8;
+            --border-color: #334155;
+            --danger: #ef4444;
+            --danger-bg: rgba(239, 68, 68, 0.15);
+            --success: #10b981;
+            --success-bg: rgba(16, 185, 129, 0.15);
+            --primary: #3b82f6;
+        }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--bg-color);
+            color: var(--text-color);
+            margin: 0;
+            padding: 24px;
+        }}
+        .container {{
+            max-width: 1200px;
+            margin: 0 auto;
+        }}
+        header {{
+            margin-bottom: 24px;
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 16px;
+        }}
+        h1 {{
+            margin: 0 0 8px 0;
+            color: #60a5fa;
+        }}
+        .metrics-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 16px;
+            margin-bottom: 24px;
+        }}
+        .metric-card {{
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 16px;
+        }}
+        .metric-card h3 {{
+            margin: 0 0 8px 0;
+            font-size: 14px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+        }}
+        .metric-card .value {{
+            font-size: 24px;
+            font-weight: bold;
+        }}
+        .text-danger {{ color: var(--danger); }}
+        .text-success {{ color: var(--success); }}
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            background: var(--card-bg);
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid var(--border-color);
+        }}
+        th, td {{
+            padding: 12px 16px;
+            text-align: left;
+            border-bottom: 1px solid var(--border-color);
+            font-size: 14px;
+        }}
+        th {{
+            background: #0b1329;
+            color: var(--text-muted);
+            font-weight: 600;
+        }}
+        tr.row-anomaly {{
+            background: var(--danger-bg);
+        }}
+        .badge {{
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: bold;
+        }}
+        .badge-danger {{ background: var(--danger); color: white; }}
+        .badge-success {{ background: var(--success); color: white; }}
+        code {{
+            background: #0b1329;
+            padding: 2px 6px;
+            border-radius: 4px;
+            color: #38bdf8;
+            font-size: 13px;
+        }}
+        pre {{
+            background: #0b1329;
+            padding: 8px;
+            border-radius: 4px;
+            overflow-x: auto;
+            color: #cbd5e1;
+            font-size: 12px;
+            margin: 4px 0;
+        }}
+        .db-error {{
+            color: var(--danger);
+            margin-bottom: 6px;
+        }}
+        details {{
+            cursor: pointer;
+        }}
+        .details-pane {{
+            margin-top: 8px;
+            padding: 8px;
+            background: #090e1a;
+            border-radius: 6px;
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🛡️ SQL Assessment Report</h1>
+            <p><strong>Target:</strong> {html.escape(report.target_url)} | <strong>Date:</strong> {scan_date}</p>
+        </header>
+
+        <div class="metrics-grid">
+            <div class="metric-card">
+                <h3>Total Probes</h3>
+                <div class="value">{report.probes_run}</div>
+            </div>
+            <div class="metric-card">
+                <h3>Anomalies Flagged</h3>
+                <div class="value {'text-danger' if report.anomalies_found > 0 else 'text-success'}">{report.anomalies_found}</div>
+            </div>
+            <div class="metric-card">
+                <h3>Baseline Latency</h3>
+                <div class="value">{report.baseline['response_time']}s (±{report.baseline.get('jitter_std_dev', 0)}s)</div>
+            </div>
+            <div class="metric-card">
+                <h3>Baseline Size</h3>
+                <div class="value">{report.baseline['response_size']} B</div>
+            </div>
+        </div>
+
+        <h2>Detailed Probe Results</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th>Param</th>
+                    <th>Probe Type</th>
+                    <th>Probe Value</th>
+                    <th>Result</th>
+                    <th>Status</th>
+                    <th>Delta Size</th>
+                    <th>Latency</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {"".join(anomaly_rows)}
+            </tbody>
+        </table>
+    </div>
+</body>
+</html>
+"""
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html_content)
+    logger.info("HTML assessment report saved to '%s'", output_path)
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="SQL Assessment Engine - Differential & Time-Based Security Audit Framework",
+        description="SQL Assessment Engine - Multi-Vector Differential & Time-Based Security Audit Framework",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -810,7 +1051,7 @@ def parse_arguments() -> argparse.Namespace:
         "--allow-host",
         action="append",
         dest="allowed_hosts",
-        help="Explicitly whitelist additional authorized domain/IP for assessment",
+        help="Explicitly whitelist additional authorized domain/IP for assessment (repeatable)",
     )
     parser.add_argument(
         "--timeout",
@@ -848,6 +1089,11 @@ def parse_arguments() -> argparse.Namespace:
         help="Path to output JSON report file (default: assessment_report.json)",
     )
     parser.add_argument(
+        "--html",
+        type=str,
+        help="Optional path to output interactive standalone HTML report (e.g., report.html)",
+    )
+    parser.add_argument(
         "--confirm-authorized",
         action="store_true",
         help="Confirm explicit legal authorization to audit the target without prompt",
@@ -879,7 +1125,10 @@ def main() -> None:
 
     allowed = set(DEFAULT_ALLOWED_HOSTS)
     if args.allowed_hosts:
-        allowed.update(args.allowed_hosts)
+        for host in args.allowed_hosts:
+            norm = normalize_host(host)
+            if norm:
+                allowed.add(norm)
 
     engine = ScannerEngine(
         allowed_hosts=allowed,
@@ -901,13 +1150,16 @@ def main() -> None:
             flag = "[ANOMALY]" if item["anomaly_detected"] else "[NORMAL] "
             error_str = f" | Error: {item['db_error_matched']}" if item["db_error_matched"] else ""
             print(
-                f"{flag} [{item['parameter']}] {item['probe_type']:<30} | "
+                f"{flag} [{item['parameter']}] {item['probe_type']:<32} | "
                 f"HTTP: {item['status_code']} | Delta: {item['size_delta']:+d}B{error_str}"
             )
 
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(asdict(report), f, indent=2)
         logger.info("Full SQL assessment report saved to '%s'", args.output)
+
+        if args.html:
+            generate_html_report(report, args.html)
 
 
 if __name__ == "__main__":

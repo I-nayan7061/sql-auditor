@@ -1,8 +1,8 @@
 # SQL Auditor (SQL Assessment Engine)
 
-**Web Application Differential & Time-Based Security Assessment Engine**
+**Web Application Differential, Time-Based & Heuristic Security Assessment Engine**
 
-A Python-based security auditing tool designed for defensive analysis and authorized testing of web applications. It uses multi-vector differential analysis, time-delay verification, and heuristic evaluation to detect anomalies that may indicate SQL injection (SQLi) vulnerabilities.
+A Python-based security auditing tool designed for defensive analysis and authorized testing of web applications. It uses multi-vector differential analysis, statistical baseline calibration, time-delay verification, and heuristic evaluation to detect anomalies that may indicate SQL injection (SQLi) vulnerabilities.
 
 > [!CAUTION]
 > **LEGAL & ETHICAL USE NOTICE**
@@ -12,7 +12,8 @@ A Python-based security auditing tool designed for defensive analysis and author
 
 ## Key Features
 
-*   **Baseline Benchmark:** Establishes normal target HTTP metrics (status code, latency, content length, body structure) prior to testing.
+*   **Multi-Sample Statistical Baseline:** Establishes normal target HTTP metrics (status code, average latency, standard deviation $\sigma$, stability ratio) over 3 pre-flight samples to suppress false positives on dynamic pages.
+*   **Normalized Host Whitelisting:** Safely normalizes allowed hosts and targets, supporting domains with ports (e.g. `localhost:8000`, `staging.example.com:8080`).
 *   **Comprehensive Error Signature Matching:** Detects database error leaks across:
     *   MySQL / MariaDB
     *   PostgreSQL
@@ -21,11 +22,11 @@ A Python-based security auditing tool designed for defensive analysis and author
     *   SQLite
     *   IBM DB2
     *   Generic SQL Engine Leaks
-*   **Multi-Vector Syntax Probes:** Probes boundary handling using quotes, backticks, parenthesis closures, comment terminators (`--`, `/**/`), and arithmetic expressions.
+*   **Multi-Vector Syntax Probes:** Probes boundary handling using quotes, backticks, parenthesis closures, comment terminators (`'--`, `/**/`), and arithmetic expressions.
 *   **Boolean Differential Testing:** Compares paired TRUE vs. FALSE logic states (numeric, string quote, double quote, parenthesis, OR conditions) to uncover boolean-based blind vulnerabilities.
-*   **Time-Based Blind SQLi Detection:** Sends database-specific sleep payloads (MySQL, PostgreSQL, MSSQL, Oracle) with **two-stage verification** to filter out transient network jitter.
-*   **Configurable Heuristics:** Customizable thresholds for size divergence and content similarity comparisons via `difflib.SequenceMatcher`.
-*   **Detailed JSON Reporting & Debug Logging:** Captures raw requests, response snippets, deltas, and heuristic scores in a structured JSON report, with optional verbose (`-v`) terminal debugging.
+*   **Time-Based Blind SQLi Detection:** Sends database-specific sleep payloads (MySQL, PostgreSQL, MSSQL, Oracle) with **dynamic timeout handling** and **two-stage verification** to filter out transient network jitter.
+*   **Non-Destructive UNION Assessment:** Tests column enumeration and non-destructive marker reflection with two-stage confirmation.
+*   **Interactive HTML & JSON Reporting:** Exports detailed JSON results and generates responsive standalone HTML reports with metric summary cards and expandable probe detail inspectors.
 
 ---
 
@@ -61,18 +62,21 @@ By default, scanning is restricted to local environments (`localhost`, `127.0.0.
 python main.py --target "http://localhost:8000/api/users?id=1"
 ```
 
-### Automated Run with Legal Confirmation
-
-Bypass the interactive authorization prompt using `--confirm-authorized`:
+### Automated Run with Legal Confirmation & HTML Report
 
 ```bash
-python main.py -t "http://localhost:8000/api/users?id=1" --confirm-authorized
+python main.py -t "http://localhost:8000/api/users?id=1" \
+  --confirm-authorized \
+  --html report.html \
+  -o assessment_report.json
 ```
 
 ### Whitelisting Remote Authorized Targets
 
 ```bash
-python main.py -t "https://staging.example.com/search?q=test" --allow-host "staging.example.com" --confirm-authorized
+python main.py -t "https://staging.example.com:8080/search?q=test" \
+  --allow-host "staging.example.com:8080" \
+  --confirm-authorized
 ```
 
 ### Verbose Mode & Custom Heuristic Thresholds
@@ -85,7 +89,7 @@ python main.py -t "http://localhost:8000/products?id=10" \
   --timeout 10 \
   --size-threshold 0.40 \
   --similarity-threshold 0.65 \
-  -o custom_report.json
+  --html audit_report.html
 ```
 
 ---
@@ -96,12 +100,13 @@ python main.py -t "http://localhost:8000/products?id=10" \
 | :--- | :--- | :--- | :--- |
 | `--target` | `-t` | `None` | Target URL with query parameters to audit (prompts if omitted). |
 | `--allow-host` | | `localhost, 127.0.0.1, ::1` | Whitelist additional authorized domains/IPs (repeatable). |
-| `--timeout` | | `8` | Per-request timeout in seconds. |
+| `--timeout` | | `8` | Per-request base timeout in seconds. |
 | `--retries` | | `2` | Number of retries on request timeout. |
 | `--verbose` | `-v` | `False` | Enable debug logging including raw HTTP request URLs and response previews. |
 | `--size-threshold` | | `0.35` | Size divergence ratio threshold for anomaly detection. |
 | `--similarity-threshold`| | `0.70` | Content similarity ratio below which an anomaly is flagged. |
 | `--output` | `-o` | `assessment_report.json` | Path to save the JSON assessment report. |
+| `--html` | | `None` | Optional path to generate a standalone interactive HTML report. |
 | `--confirm-authorized`| | `False` | Confirm explicit legal authorization without interactive prompt. |
 
 ---
@@ -113,14 +118,11 @@ The scanner provides real-time terminal output flagging anomalies:
 ```text
 ======================================================================
 SQL ASSESSMENT REPORT FOR: http://localhost:8000/api/users?id=1
-Total Probes:       21
+Total Probes:       22
 Anomalies Flagged:  2
 ======================================================================
-[NORMAL]  [id] Syntax Probe (Single Quote)    | HTTP: 200 | Delta: +0B
-[ANOMALY] [id] Boolean Differential (...)     | HTTP: 200 | Delta: +240B
-[ANOMALY] [id] Time-Based SQLi (MySQL Sleep)  | HTTP: 200 | Delta: +0B
+[NORMAL]  [id] Syntax Probe (Single Quote)      | HTTP: 200 | Delta: +0B
+[ANOMALY] [id] Boolean Differential (...)       | HTTP: 200 | Delta: +240B
+[ANOMALY] [id] Time-Based SQLi (MySQL Sleep)    | HTTP: 200 | Delta: +0B
+[NORMAL]  [id] UNION Technique Assessment       | HTTP: 200 | Delta: +0B
 ```
-
-A detailed JSON report (`assessment_report.json`) is generated containing:
-* Baseline metrics (`status_code`, `response_time`, `response_size`)
-* Probe-by-probe breakdown (`heuristics`, `raw_request`, `raw_response_snippet`, `db_error_matched`, deltas)
