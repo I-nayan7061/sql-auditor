@@ -1,6 +1,9 @@
 __pycache__/
 *.py[cod]
-*.json
+assessment_report.json
+*_report.json
+report.html
+*_report.html
 .venv/
 venv/
 env/

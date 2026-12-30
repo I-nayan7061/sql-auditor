@@ -13,7 +13,7 @@ A Python-based security auditing tool designed for defensive analysis and author
 ## Key Features
 
 *   **Multi-Sample Statistical Baseline:** Establishes normal target HTTP metrics (status code, average latency, standard deviation $\sigma$, stability ratio) over 3 pre-flight samples to suppress false positives on dynamic pages.
-*   **Normalized Host Whitelisting:** Safely normalizes allowed hosts and targets, supporting domains with ports (e.g. `localhost:8000`, `staging.example.com:8080`).
+*   **Port-Aware Host Whitelisting & Redirect Protection:** Normalizes allowed hosts and targets with port enforcement (e.g., `--allow-host staging.example.com:8080` permits only port `8080`, while bare hosts like `localhost` permit any port) and blocks out-of-scope HTTP redirects.
 *   **Comprehensive Error Signature Matching:** Detects database error leaks across:
     *   MySQL / MariaDB
     *   PostgreSQL
@@ -23,10 +23,10 @@ A Python-based security auditing tool designed for defensive analysis and author
     *   IBM DB2
     *   Generic SQL Engine Leaks
 *   **Multi-Vector Syntax Probes:** Probes boundary handling using quotes, backticks, parenthesis closures, comment terminators (`'--`, `/**/`), and arithmetic expressions.
-*   **Boolean Differential Testing:** Compares paired TRUE vs. FALSE logic states (numeric, string quote, double quote, parenthesis, OR conditions) to uncover boolean-based blind vulnerabilities.
-*   **Time-Based Blind SQLi Detection:** Sends database-specific sleep payloads (MySQL, PostgreSQL, MSSQL, Oracle) with **dynamic timeout handling** and **two-stage verification** to filter out transient network jitter.
-*   **Non-Destructive UNION Assessment:** Tests column enumeration and non-destructive marker reflection with two-stage confirmation.
-*   **Interactive HTML & JSON Reporting:** Exports detailed JSON results and generates responsive standalone HTML reports with metric summary cards and expandable probe detail inspectors.
+*   **Boolean Differential Testing:** Compares paired TRUE vs. FALSE logic states (numeric, string quote, double quote, parenthesis, OR conditions) using calibrated thresholds, two-stage confirmation, and error inspection across both responses.
+*   **Time-Based Blind SQLi Detection:** Sends database-specific sleep payloads (MySQL, PostgreSQL, MSSQL, Oracle) with **dynamic timeout handling**, **jitter-aware delay thresholds**, **single-attempt timing**, and **two-stage verification** (treating timeouts as inconclusive rather than confirmed SQLi).
+*   **Non-Destructive UNION Assessment:** Tests column enumeration (single-column NULL-padded and multi-marker column discovery) and marker reflection **outside echoed input** with two-stage confirmation.
+*   **Standalone HTML & JSON Reporting:** Exports detailed JSON results and generates XSS-escaped standalone HTML reports with metric summary cards and expandable probe detail panels.
 
 ---
 
@@ -106,8 +106,16 @@ python main.py -t "http://localhost:8000/products?id=10" \
 | `--size-threshold` | | `0.35` | Size divergence ratio threshold for anomaly detection. |
 | `--similarity-threshold`| | `0.70` | Content similarity ratio below which an anomaly is flagged. |
 | `--output` | `-o` | `assessment_report.json` | Path to save the JSON assessment report. |
-| `--html` | | `None` | Optional path to generate a standalone interactive HTML report. |
+| `--html` | | `None` | Optional path to generate a standalone HTML report. |
 | `--confirm-authorized`| | `False` | Confirm explicit legal authorization without interactive prompt. |
+
+---
+
+## Running Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ---
 
